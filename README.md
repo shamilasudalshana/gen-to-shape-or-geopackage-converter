@@ -29,17 +29,73 @@ END
 
 | File | Purpose |
 |------|---------|
+| `gen_importer_qgis.py` | QGIS script — Processing Toolbox or Python Console |
 | `gen_to_shapefile.py` | Standalone command-line converter (no QGIS needed) |
-| `gen_importer_qgis.py` | QGIS Python Console script with a simple dialog UI |
 
 ---
 
-## Quick start
+## Option A — QGIS Processing Toolbox ✅ Recommended for shared use
 
-### Option A — Command line (standalone)
+This is the easiest option for colleagues. The script appears as a standard tool in the QGIS Processing Toolbox — no programming knowledge needed.
+
+### Step 1 — Copy the script to the QGIS scripts folder
+
+| Platform | Path |
+|----------|------|
+| **Windows** | `C:\Users\<username>\AppData\Roaming\QGIS\QGIS3\profiles\default\processing\scripts\` |
+| **Linux** | `~/.local/share/QGIS/QGIS3/profiles/default/processing/scripts/` |
+| **macOS** | `~/Library/Application Support/QGIS/QGIS3/profiles/default/processing/scripts/` |
+
+Copy `gen_importer_qgis.py` into that folder. Create the folder if it does not exist.
+
+### Step 2 — Open the tool in QGIS
+
+1. Open QGIS
+2. Go to **Processing → Toolbox** (or press `Ctrl+Alt+T`)
+3. Click the **green refresh button** (⟳) at the top of the Toolbox panel
+4. Look for **Scripts → HG Nord tools → Import .gen polyline file**
+5. Double-click to open — a standard QGIS parameter dialog appears
+
+![Processing Toolbox dialog with file picker, CRS selector and format dropdown]
+
+### Step 3 — Fill in the parameters
+
+| Parameter | What to enter |
+|-----------|--------------|
+| Input `.gen` file | Browse to your `.gen` file |
+| Coordinate Reference System | Enter EPSG code, e.g. `EPSG:5650` — or use the CRS selector button |
+| Output format | GeoPackage (recommended) or Shapefile |
+| Output folder | Where to save the file |
+| Load result into QGIS | ✓ checked by default — layer appears on canvas automatically |
+
+Click **Run**. The layer is written to disk and loaded into the QGIS project.
+
+### No installation required
+
+> **`gen_importer_qgis.py` uses only modules that are already bundled with every standard QGIS installation.** No `pip install` is needed. Colleagues only need QGIS — nothing else.
+
+This works because the script uses `QgsVectorFileWriter` (QGIS built-in) instead of external packages like `pyshp` or `fiona`. QGIS handles CRS, file writing, and `.prj` generation internally.
+
+---
+
+## Option B — QGIS Python Console
+
+Useful for quick one-off conversions or testing without copying files.
+
+1. Open QGIS → **Plugins → Python Console**
+2. Click **Show Editor** (script pad icon on the right)
+3. Click **Open** and select `gen_importer_qgis.py`
+4. Press **▶ Run script**
+5. A dialog opens — fill in the file, CRS, and output options, then click **Import**
+
+---
+
+## Option C — Command line (no QGIS needed)
+
+For scripted batch conversion or server environments without QGIS.
 
 ```bash
-# Install dependencies
+# Install dependencies (only needed for this option)
 pip install pyshp pyproj fiona
 
 # Convert to Shapefile only
@@ -59,15 +115,6 @@ input.prj   ← CRS in WKT1_ESRI format (auto-detected by QGIS)
 input.gpkg  ← GeoPackage with CRS embedded (optional, --gpkg flag)
 ```
 
-### Option B — QGIS Python Console (with dialog UI)
-
-1. Open QGIS → **Plugins → Python Console**
-2. Click **Show Editor** (script pad icon)
-3. Open `gen_importer_qgis.py` → press **▶ Run**
-4. A dialog opens — browse to your `.gen` file, select CRS, choose output format, click **Import**
-
-The layer loads directly onto the QGIS canvas.
-
 ---
 
 ## Choosing a CRS
@@ -76,13 +123,13 @@ The EPSG code must match the coordinate system of your model. Common codes used 
 
 | EPSG | Name | When to use |
 |------|------|-------------|
-| **5650** | ETRS89 / UTM zone 33N (zE-N) | FEFLOW models in MV — coordinates start with `332…`–`334…` |
+| **5650** | ETRS89 / UTM zone 33N (zE-N) | FEFLOW models in MV — X coordinates start with `332…`–`334…` |
 | 25833 | ETRS89 / UTM zone 33N | Standard modern UTM 33N |
 | 25832 | ETRS89 / UTM zone 32N | Western Germany |
 | 31469 | DHDN / GK zone 5 | Legacy DDR Gauss-Krüger maps |
-| 4326  | WGS 84 | Geographic (degrees) |
+| 4326 | WGS 84 | Geographic coordinates (degrees) |
 
-> **Tip:** If your X coordinates start with `33…` followed by 6 digits (e.g. `33291375`), you are likely in **EPSG:5650** — the `33` prefix is the UTM zone number embedded in the false easting.
+> **Tip:** If your X coordinates start with `33` followed by 6 more digits (e.g. `33291375`), you are likely in **EPSG:5650** — the `33` prefix is the UTM zone number embedded in the false easting.
 
 ---
 
@@ -94,13 +141,7 @@ The EPSG code must match the coordinate system of your model. Common codes used 
 No transform is available between unnamed and EPSG:4326 - WGS 84.
 ```
 
-**GeoPackage** (`.gpkg`) stores the CRS natively alongside the geometry — no ambiguity, no transform errors. It is the recommended modern format for projected data.
-
----
-
-## Why WKT1_ESRI in the `.prj` file?
-
-Shapefile `.prj` files must use the older **WKT1_ESRI** dialect. Writing **WKT2** (the newer ISO standard) causes QGIS and GDAL to fail CRS recognition, showing "Unknown CRS" or prompting the user to assign a CRS manually. This tool always writes WKT1_ESRI.
+**GeoPackage** (`.gpkg`) stores the CRS natively alongside the geometry — no transform errors, no manual CRS assignment.
 
 ---
 
@@ -111,20 +152,18 @@ Each output feature contains three attribute fields:
 | Field | Type | Description |
 |-------|------|-------------|
 | `fid` | Integer | Sequential 0-based feature index |
-| `well_id` | Integer | ID from the `.gen` file header (e.g. well number) |
+| `well_id` | Integer | ID integer from the `.gen` header line |
 | `n_pts` | Integer | Number of vertices in the polyline |
 
 ---
 
-## Dependencies
+## Dependencies by option
 
-| Package | Used for | Install |
-|---------|----------|---------|
-| `pyshp` | Shapefile read/write | `pip install pyshp` |
-| `pyproj` | CRS / WKT1_ESRI `.prj` | `pip install pyproj` |
-| `fiona` | GeoPackage write | `pip install fiona` |
-
-In a QGIS environment, run these in the **OSGeo4W Shell** (Windows) or your system terminal with the QGIS Python environment activated.
+| Option | Requires | Extra install? |
+|--------|----------|----------------|
+| A — Processing Toolbox | QGIS only | **None** |
+| B — Python Console | QGIS only | **None** |
+| C — Command line | Python + pip packages | `pip install pyshp pyproj fiona` |
 
 ---
 

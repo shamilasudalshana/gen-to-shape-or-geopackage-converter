@@ -1,71 +1,102 @@
 """
 gen_importer_qgis.py
 =====================
-QGIS Python Console / Plugin script.
-Reads a .gen polyline file and loads it directly as a vector layer in QGIS
-with a simple Qt dialog for file selection and CRS input.
+Converts .gen polyline files to Shapefile or GeoPackage and loads
+them into QGIS. Works in two modes:
 
-Fixes vs v1:
-  - .prj written as WKT1_ESRI (not WKT2) — QGIS now auto-detects CRS on load
-  - GeoJSON output removed: RFC 7946 mandates EPSG:4326, causing
-    "No transform available" errors for projected CRS data.
-    Replaced with GeoPackage (.gpkg) which stores any CRS natively.
+  MODE 1 – QGIS Processing Toolbox (recommended for shared use)
+  ---------------------------------------------------------------
+  Copy this file to the QGIS user scripts folder:
 
-HOW TO USE
-----------
-Option A – QGIS Python Console (quickest):
-    1. Open QGIS → Plugins → Python Console
-    2. Click "Show editor" (script pad icon)
-    3. Open or paste this file → press ▶ Run
-    4. A dialog appears → pick your .gen file, set CRS → Import
+    Windows : C:/Users/<you>/AppData/Roaming/QGIS/QGIS3/profiles/default/processing/scripts/
+    Linux   : ~/.local/share/QGIS/QGIS3/profiles/default/processing/scripts/
+    macOS   : ~/Library/Application Support/QGIS/QGIS3/profiles/default/processing/scripts/
 
-Option B – Save as QGIS Processing script:
-    Place in:
-        ~/.local/share/QGIS/QGIS3/profiles/default/processing/scripts/
-    Then run from Processing Toolbox → Scripts → gen_importer_qgis
+  Then in QGIS: Processing Toolbox → Scripts → gen_importer_qgis
+  (Refresh the toolbox with the green refresh button if it doesn't appear.)
 
-Dependencies (within QGIS Python environment):
-    pip install pyshp pyproj fiona
-    (run in OSGeo4W Shell or: QGIS → Python Console → import subprocess;
-     subprocess.run(['pip', 'install', 'pyshp', 'pyproj', 'fiona']))
+  MODE 2 – QGIS Python Console (quick, no copy needed)
+  ---------------------------------------------------------------
+  Plugins → Python Console → Show Editor → open this file → ▶ Run
+
+ZERO EXTERNAL DEPENDENCIES
+  Uses only modules bundled with every standard QGIS installation:
+    - qgis.core  (QgsVectorFileWriter, QgsCoordinateReferenceSystem, …)
+    - qgis.PyQt  (Qt dialog widgets)
+  No pip install needed on colleagues' machines.
+
+Author: HG Nord GIS workflows
 """
 
 import re
 import os
 from pathlib import Path
 
+# --- QGIS Processing imports (for Toolbox mode) ---
+from qgis.core import (
+    QgsProcessingAlgorithm,
+    QgsProcessingParameterFile,
+    QgsProcessingParameterCrs,
+    QgsProcessingParameterEnum,
+    QgsProcessingParameterBoolean,
+    QgsProcessingParameterFolderDestination,
+    QgsProcessingException,
+    QgsVectorLayer,
+    QgsVectorFileWriter,
+    QgsFeature,
+    QgsGeometry,
+    QgsPointXY,
+    QgsProject,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransformContext,
+    QgsField,
+    QgsFields,
+    QgsWkbTypes,
+)
+from qgis.PyQt.QtCore import QVariant
+
+# --- Qt dialog imports (for Console/Dialog mode) ---
 from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QFileDialog, QCheckBox, QMessageBox, QGroupBox,
-    QComboBox, QProgressBar, QApplication,
-)
-from qgis.core import (
-    QgsVectorLayer, QgsFeature, QgsGeometry, QgsPointXY,
-    QgsProject, QgsCoordinateReferenceSystem,
+    QPushButton, QFileDialog, QCheckBox, QMessageBox,
+    QGroupBox, QComboBox, QProgressBar, QApplication,
 )
 
 
-# ---------------------------------------------------------------------------
-# Core parser
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# CORE PARSER  (shared by both modes, no external dependencies)
+# ===========================================================================
 
 def parse_gen(filepath: str) -> list:
-    """Return list of {"fid": int, "id": int, "coordinates": [(x,y),...]}"""
-    features = []
-    current_id = None
-    current_pts = []
-    fid = 0
+    """
+    Parse a .gen file and return a list of feature dicts:
+        [{"fid": int, "id": int, "coordinates": [(x, y), ...]}, ...]
 
-    id_pattern    = re.compile(r"^-?\d+$")
-    coord_pattern = re.compile(
-        r"^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$"
-    )
+    Format:
+        <integer_id>
+        x1, y1
+        x2, y2
+        ...
+        END
+        <integer_id>
+        ...
+        END
+        END        ← file terminator
+    """
+    features    = []
+    current_id  = None
+    current_pts = []
+    fid         = 0
+
+    id_re    = re.compile(r"^-?\d+$")
+    coord_re = re.compile(r"^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$")
 
     with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             line = raw.strip()
             if not line:
                 continue
+
             if line.upper() == "END":
                 if current_pts:
                     features.append({
@@ -74,9 +105,10 @@ def parse_gen(filepath: str) -> list:
                     })
                     fid += 1
                 current_pts = []
-                current_id = None
-            elif id_pattern.match(line):
-                if current_pts:
+                current_id  = None
+
+            elif id_re.match(line):
+                if current_pts:               # safety: save any open block
                     features.append({
                         "fid": fid, "id": current_id,
                         "coordinates": current_pts,
@@ -84,133 +116,202 @@ def parse_gen(filepath: str) -> list:
                     fid += 1
                     current_pts = []
                 current_id = int(line)
+
             else:
-                m = coord_pattern.match(line)
+                m = coord_re.match(line)
                 if m:
                     current_pts.append((float(m.group(1)), float(m.group(2))))
 
     return features
 
 
-# ---------------------------------------------------------------------------
-# QGIS memory layer builder
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# QGIS LAYER BUILDER  (in-memory layer, no file written)
+# ===========================================================================
 
-def features_to_qgis_layer(features: list, layer_name: str,
-                            crs_string: str = "EPSG:5650") -> QgsVectorLayer:
-    uri = (
-        f"LineString?crs={crs_string}"
-        "&field=fid:integer&field=well_id:integer&field=n_pts:integer&index=yes"
-    )
-    layer = QgsVectorLayer(uri, layer_name, "memory")
+def build_memory_layer(features: list, name: str, crs: QgsCoordinateReferenceSystem):
+    """Build an in-memory QgsVectorLayer from parsed features."""
+    uri   = f"LineString?crs={crs.authid()}&index=yes"
+    layer = QgsVectorLayer(uri, name, "memory")
     if not layer.isValid():
-        raise RuntimeError(f"Could not create memory layer with CRS: {crs_string}")
+        raise RuntimeError(f"Could not create memory layer with CRS: {crs.authid()}")
 
-    provider = layer.dataProvider()
-    qgs_features = []
+    # Add fields
+    dp = layer.dataProvider()
+    dp.addAttributes([
+        QgsField("fid",     QVariant.Int),
+        QgsField("well_id", QVariant.Int),
+        QgsField("n_pts",   QVariant.Int),
+    ])
+    layer.updateFields()
+
+    # Add features
+    qfeatures = []
     for feat in features:
         pts  = [QgsPointXY(x, y) for x, y in feat["coordinates"]]
         geom = QgsGeometry.fromPolylineXY(pts)
         qf   = QgsFeature()
         qf.setGeometry(geom)
         qf.setAttributes([feat["fid"], feat["id"], len(feat["coordinates"])])
-        qgs_features.append(qf)
+        qfeatures.append(qf)
 
-    provider.addFeatures(qgs_features)
+    dp.addFeatures(qfeatures)
     layer.updateExtents()
     return layer
 
 
-# ---------------------------------------------------------------------------
-# Shapefile writer — WKT1_ESRI .prj for reliable QGIS CRS detection
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# FILE WRITER  (Shapefile or GeoPackage via QgsVectorFileWriter — no pip deps)
+# ===========================================================================
 
-def write_shapefile_from_features(features: list, output_path: str,
-                                   epsg: int = None):
-    try:
-        import shapefile
-    except ImportError:
-        raise ImportError(
-            "pyshp not found.\n"
-            "Install: pip install pyshp  (run in OSGeo4W Shell)"
+def write_layer_to_file(layer: QgsVectorLayer, output_path: str,
+                        driver: str = "GPKG") -> str:
+    """
+    Save a QgsVectorLayer to disk using QGIS native writer.
+
+    Parameters
+    ----------
+    layer       : QgsVectorLayer (memory layer from build_memory_layer)
+    output_path : full file path including extension (.shp or .gpkg)
+    driver      : 'GPKG' for GeoPackage (default), 'ESRI Shapefile' for .shp
+
+    Returns the output path on success, raises RuntimeError on failure.
+
+    Notes
+    -----
+    - QGIS writes the .prj as WKT1_ESRI automatically for Shapefiles.
+    - QGIS stores the CRS natively for GeoPackage — no extra sidecar files.
+    - No external packages required (QgsVectorFileWriter is part of QGIS core).
+    """
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName    = driver
+    options.fileEncoding  = "UTF-8"
+
+    error, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(
+        layer,
+        output_path,
+        QgsCoordinateTransformContext(),
+        options,
+    )
+
+    if error != QgsVectorFileWriter.NoError:
+        raise RuntimeError(
+            f"QgsVectorFileWriter failed (error {error}): {msg}"
         )
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    with shapefile.Writer(str(out), shapeType=shapefile.POLYLINE) as w:
-        w.field("fid",     "N", size=10)
-        w.field("well_id", "N", size=10)
-        w.field("n_pts",   "N", size=10)
-        for feat in features:
-            w.line([[[x, y] for x, y in feat["coordinates"]]])
-            w.record(feat["fid"], feat["id"], len(feat["coordinates"]))
-
-    # Write WKT1_ESRI .prj — critical for auto CRS detection in QGIS
-    if epsg:
-        try:
-            from pyproj import CRS
-            wkt1 = CRS.from_epsg(epsg).to_wkt(version="WKT1_ESRI")
-            with open(str(out) + ".prj", "w") as prj:
-                prj.write(wkt1)
-        except ImportError:
-            pass  # .prj optional; user can assign CRS in QGIS
+    return output_path
 
 
-# ---------------------------------------------------------------------------
-# GeoPackage writer — CRS-aware, replaces GeoJSON for projected data
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# MODE 1 — QGIS PROCESSING ALGORITHM  (appears in Processing Toolbox)
+# ===========================================================================
 
-def write_gpkg_from_features(features: list, output_path: str,
-                              epsg: int = 5650):
+class GenImporterAlgorithm(QgsProcessingAlgorithm):
     """
-    GeoJSON is NOT used here because RFC 7946 mandates EPSG:4326,
-    which causes QGIS to show "No transform available" for projected data.
-    GeoPackage (.gpkg) natively stores the CRS — no such issue.
+    QGIS Processing algorithm — appears in Toolbox under Scripts.
+    All parameters are exposed as proper Toolbox widgets (file picker,
+    CRS selector, format dropdown, etc.).
     """
-    try:
-        import fiona
-        from pyproj import CRS as ProjCRS
-    except ImportError:
-        raise ImportError(
-            "fiona not found.\n"
-            "Install: pip install fiona  (run in OSGeo4W Shell)"
+
+    INPUT      = "INPUT"
+    CRS        = "CRS"
+    FORMAT     = "FORMAT"
+    OUTPUT_DIR = "OUTPUT_DIR"
+    LOAD       = "LOAD"
+
+    FORMATS = ["GeoPackage (.gpkg)  [recommended]", "Shapefile (.shp)"]
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterFile(
+            self.INPUT, "Input .gen file",
+            behavior=QgsProcessingParameterFile.File,
+            fileFilter="GEN files (*.gen);;All files (*)",
+        ))
+        self.addParameter(QgsProcessingParameterCrs(
+            self.CRS, "Coordinate Reference System",
+            defaultValue="EPSG:5650",
+        ))
+        self.addParameter(QgsProcessingParameterEnum(
+            self.FORMAT, "Output format",
+            options=self.FORMATS,
+            defaultValue=0,
+        ))
+        self.addParameter(QgsProcessingParameterFolderDestination(
+            self.OUTPUT_DIR, "Output folder",
+        ))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.LOAD, "Load result into QGIS after export",
+            defaultValue=True,
+        ))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        gen_path   = self.parameterAsFile(parameters, self.INPUT, context)
+        crs        = self.parameterAsCrs(parameters, self.CRS, context)
+        fmt_idx    = self.parameterAsEnum(parameters, self.FORMAT, context)
+        out_dir    = self.parameterAsString(parameters, self.OUTPUT_DIR, context)
+        load_layer = self.parameterAsBoolean(parameters, self.LOAD, context)
+
+        use_gpkg = (fmt_idx == 0)
+        driver   = "GPKG" if use_gpkg else "ESRI Shapefile"
+        ext      = ".gpkg" if use_gpkg else ".shp"
+        stem     = Path(gen_path).stem
+
+        feedback.setProgressText(f"Parsing {gen_path} …")
+        features = parse_gen(gen_path)
+        feedback.pushInfo(f"Found {len(features)} polyline features")
+
+        if feedback.isCanceled():
+            return {}
+
+        feedback.setProgressText("Building layer …")
+        layer = build_memory_layer(features, stem, crs)
+
+        out_path = os.path.join(out_dir, stem + ext)
+        feedback.setProgressText(f"Writing {driver} → {out_path} …")
+        write_layer_to_file(layer, out_path, driver=driver)
+        feedback.pushInfo(f"Written: {out_path}")
+
+        if load_layer:
+            if use_gpkg:
+                load_path = f"{out_path}|layername={stem}"
+            else:
+                load_path = out_path
+            result_layer = QgsVectorLayer(load_path, stem, "ogr")
+            if result_layer.isValid():
+                QgsProject.instance().addMapLayer(result_layer)
+                feedback.pushInfo("Layer loaded into QGIS project.")
+            else:
+                feedback.pushWarning("Layer written but could not be loaded automatically.")
+
+        return {"OUTPUT": out_path}
+
+    # --- Required metadata ---
+    def name(self):        return "gen_importer"
+    def displayName(self): return "Import .gen polyline file"
+    def group(self):       return "HG Nord tools"
+    def groupId(self):     return "hgnord"
+    def shortHelpString(self):
+        return (
+            "Converts ArcInfo/FEFLOW .gen polyline files to Shapefile or GeoPackage.\n\n"
+            "The .gen format stores polylines as plain text: an integer ID, "
+            "x,y coordinate pairs, and END markers.\n\n"
+            "No external Python packages required — uses only QGIS built-in modules."
         )
-
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    schema = {
-        "geometry": "LineString",
-        "properties": {"fid": "int", "well_id": "int", "n_pts": "int"},
-    }
-
-    with fiona.open(
-        str(out), "w", driver="GPKG", schema=schema, crs=ProjCRS.from_epsg(epsg).to_dict()
-    ) as dst:
-        for feat in features:
-            dst.write({
-                "geometry": {
-                    "type": "LineString",
-                    "coordinates": feat["coordinates"],
-                },
-                "properties": {
-                    "fid":     feat["fid"],
-                    "well_id": feat["id"],
-                    "n_pts":   len(feat["coordinates"]),
-                },
-            })
+    def createInstance(self):
+        return GenImporterAlgorithm()
 
 
-# ---------------------------------------------------------------------------
-# Qt Dialog
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# MODE 2 — SIMPLE DIALOG (for Python Console use)
+# ===========================================================================
 
 class GenImporterDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Import .gen Polyline File  –  HG Nord")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(560)
         self._build_ui()
 
     def _build_ui(self):
@@ -219,15 +320,15 @@ class GenImporterDialog(QDialog):
         # --- Input ---
         grp_in = QGroupBox("Input")
         lay_in = QVBoxLayout(grp_in)
-        row1 = QHBoxLayout()
-        row1.addWidget(QLabel(".gen file:"))
+        row = QHBoxLayout()
+        row.addWidget(QLabel(".gen file:"))
         self.le_input = QLineEdit()
         self.le_input.setPlaceholderText("Select input .gen file …")
-        row1.addWidget(self.le_input)
-        btn_browse_in = QPushButton("Browse")
-        btn_browse_in.clicked.connect(self._browse_input)
-        row1.addWidget(btn_browse_in)
-        lay_in.addLayout(row1)
+        row.addWidget(self.le_input)
+        btn = QPushButton("Browse")
+        btn.clicked.connect(self._browse_input)
+        row.addWidget(btn)
+        lay_in.addLayout(row)
         layout.addWidget(grp_in)
 
         # --- CRS ---
@@ -237,66 +338,56 @@ class GenImporterDialog(QDialog):
         row_crs.addWidget(QLabel("EPSG:"))
         self.le_crs = QLineEdit("5650")
         self.le_crs.setFixedWidth(80)
-        self.le_crs.setToolTip("Enter EPSG integer code only, e.g. 5650")
+        self.le_crs.setToolTip("Enter EPSG integer, e.g. 5650")
         row_crs.addWidget(self.le_crs)
-
-        self.cb_crs_preset = QComboBox()
-        self.cb_crs_preset.addItems([
-            "5650 – ETRS89/UTM 33N zE-N  (GK5-style prefix, MV models)",
+        self.cb_preset = QComboBox()
+        self.cb_preset.addItems([
+            "5650 – ETRS89/UTM 33N zE-N  (FEFLOW/MV models)",
             "25833 – ETRS89/UTM 33N",
             "25832 – ETRS89/UTM 32N",
-            "31469 – DHDN/GK zone 5 (legacy DDR)",
+            "31469 – DHDN/GK zone 5  (legacy DDR)",
             "4326  – WGS 84 geographic",
         ])
-        self.cb_crs_preset.currentIndexChanged.connect(self._apply_preset)
-        row_crs.addWidget(self.cb_crs_preset)
+        self.cb_preset.currentIndexChanged.connect(
+            lambda i: self.le_crs.setText(
+                ["5650","25833","25832","31469","4326"][i]
+            )
+        )
+        row_crs.addWidget(self.cb_preset)
         lay_crs.addLayout(row_crs)
         layout.addWidget(grp_crs)
 
         # --- Output ---
         grp_out = QGroupBox("Output")
         lay_out = QVBoxLayout(grp_out)
-
-        self.chk_memory = QCheckBox(
-            "Load as temporary memory layer in QGIS  (no file written)"
-        )
+        self.chk_memory = QCheckBox("Load as temporary memory layer (no file written)")
         self.chk_memory.setChecked(True)
         lay_out.addWidget(self.chk_memory)
-
-        self.chk_shp = QCheckBox("Save as Shapefile  (.shp + .prj in WKT1_ESRI)")
-        lay_out.addWidget(self.chk_shp)
-
-        self.chk_gpkg = QCheckBox(
-            "Save as GeoPackage  (.gpkg)  ← recommended: CRS stored natively"
-        )
+        self.chk_gpkg = QCheckBox("Save as GeoPackage (.gpkg)  ← recommended")
         lay_out.addWidget(self.chk_gpkg)
-
+        self.chk_shp  = QCheckBox("Save as Shapefile (.shp)")
+        lay_out.addWidget(self.chk_shp)
         row_out = QHBoxLayout()
         row_out.addWidget(QLabel("Output folder:"))
-        self.le_output = QLineEdit()
-        self.le_output.setPlaceholderText("(required when saving files)")
-        row_out.addWidget(self.le_output)
-        btn_browse_out = QPushButton("Browse")
-        btn_browse_out.clicked.connect(self._browse_output)
-        row_out.addWidget(btn_browse_out)
+        self.le_out = QLineEdit()
+        self.le_out.setPlaceholderText("(required when saving files)")
+        row_out.addWidget(self.le_out)
+        btn_out = QPushButton("Browse")
+        btn_out.clicked.connect(self._browse_output)
+        row_out.addWidget(btn_out)
         lay_out.addLayout(row_out)
         layout.addWidget(grp_out)
 
-        # Note about GeoJSON
         note = QLabel(
-            "ℹ  GeoJSON is not offered: RFC 7946 mandates EPSG:4326, "
-            "causing QGIS CRS errors with projected data. Use GeoPackage instead."
+            "ℹ  No external packages needed — uses QGIS built-in modules only."
         )
-        note.setWordWrap(True)
         note.setStyleSheet("color: gray; font-size: 10px;")
         layout.addWidget(note)
 
-        # --- Progress ---
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
 
-        # --- Buttons ---
         btn_row = QHBoxLayout()
         self.btn_ok = QPushButton("Import")
         self.btn_ok.setDefault(True)
@@ -314,38 +405,28 @@ class GenImporterDialog(QDialog):
         )
         if path:
             self.le_input.setText(path)
-            if not self.le_output.text():
-                self.le_output.setText(str(Path(path).parent))
+            if not self.le_out.text():
+                self.le_out.setText(str(Path(path).parent))
 
     def _browse_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Select output folder")
         if folder:
-            self.le_output.setText(folder)
-
-    def _apply_preset(self, idx):
-        codes = ["5650", "25833", "25832", "31469", "4326"]
-        self.le_crs.setText(codes[idx])
+            self.le_out.setText(folder)
 
     def _run(self):
         gen_path = self.le_input.text().strip()
-        out_dir  = self.le_output.text().strip()
-
+        out_dir  = self.le_out.text().strip()
         try:
             epsg = int(self.le_crs.text().strip())
         except ValueError:
             QMessageBox.warning(self, "Error", "Enter a valid EPSG integer (e.g. 5650).")
             return
 
-        crs_str = f"EPSG:{epsg}"
-
         if not gen_path or not os.path.isfile(gen_path):
             QMessageBox.warning(self, "Error", "Please select a valid .gen file.")
             return
-
-        need_folder = self.chk_shp.isChecked() or self.chk_gpkg.isChecked()
-        if need_folder and not out_dir:
-            QMessageBox.warning(self, "Error",
-                "Please specify an output folder for file export.")
+        if (self.chk_gpkg.isChecked() or self.chk_shp.isChecked()) and not out_dir:
+            QMessageBox.warning(self, "Error", "Please specify an output folder.")
             return
 
         self.btn_ok.setEnabled(False)
@@ -354,38 +435,40 @@ class GenImporterDialog(QDialog):
         QApplication.processEvents()
 
         try:
-            features   = parse_gen(gen_path)
-            layer_name = Path(gen_path).stem
+            features = parse_gen(gen_path)
+            stem     = Path(gen_path).stem
+            crs      = QgsCoordinateReferenceSystem(f"EPSG:{epsg}")
+
+            layer = build_memory_layer(features, stem, crs)
 
             if self.chk_memory.isChecked():
-                layer = features_to_qgis_layer(features, layer_name, crs_str)
                 QgsProject.instance().addMapLayer(layer)
 
-            if self.chk_shp.isChecked():
-                shp_out = os.path.join(out_dir, layer_name)
-                write_shapefile_from_features(features, shp_out, epsg=epsg)
-                if not self.chk_memory.isChecked():
-                    sl = QgsVectorLayer(shp_out + ".shp", layer_name, "ogr")
-                    if sl.isValid():
-                        QgsProject.instance().addMapLayer(sl)
-
             if self.chk_gpkg.isChecked():
-                gpkg_out = os.path.join(out_dir, layer_name + ".gpkg")
-                write_gpkg_from_features(features, gpkg_out, epsg=epsg)
-                if not self.chk_memory.isChecked() and not self.chk_shp.isChecked():
-                    gl = QgsVectorLayer(gpkg_out + f"|layername={layer_name}",
-                                        layer_name, "ogr")
+                out_path = os.path.join(out_dir, stem + ".gpkg")
+                write_layer_to_file(layer, out_path, driver="GPKG")
+                if not self.chk_memory.isChecked():
+                    gl = QgsVectorLayer(
+                        f"{out_path}|layername={stem}", stem, "ogr"
+                    )
                     if gl.isValid():
                         QgsProject.instance().addMapLayer(gl)
 
+            if self.chk_shp.isChecked():
+                out_path = os.path.join(out_dir, stem + ".shp")
+                write_layer_to_file(layer, out_path, driver="ESRI Shapefile")
+                if not self.chk_memory.isChecked() and not self.chk_gpkg.isChecked():
+                    sl = QgsVectorLayer(out_path, stem, "ogr")
+                    if sl.isValid():
+                        QgsProject.instance().addMapLayer(sl)
+
             self.progress.setRange(0, 1)
             self.progress.setValue(1)
-
             QMessageBox.information(
                 self, "Done",
                 f"✓  {len(features)} polyline features imported\n"
-                f"   Layer : {layer_name}\n"
-                f"   CRS   : {crs_str}",
+                f"   Layer : {stem}\n"
+                f"   CRS   : EPSG:{epsg}",
             )
             self.accept()
 
@@ -395,19 +478,21 @@ class GenImporterDialog(QDialog):
             self.btn_ok.setEnabled(True)
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# ENTRY POINTS
+# ===========================================================================
 
 def run_gen_importer():
+    """Call from QGIS Python Console to open the dialog."""
     dlg = GenImporterDialog(iface.mainWindow())
     dlg.exec_()
 
 
+# Auto-run when executed via Python Console "Run script" button
 if __name__ == "__main__":
     run_gen_importer()
 else:
     try:
         run_gen_importer()
     except NameError:
-        pass
+        pass  # Running as Processing algorithm — dialog not needed
